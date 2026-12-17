@@ -25,6 +25,12 @@
   and Python scores drinks against the customer's words and gives the model the top matches to
   explain. The bot suggests 2–3 drinks at a time; replies that name unmatched drinks or syrups
   are retried once, then replaced with a list built from the menu.
+- **Guided questions (added after testing one-word answers):** the chat model answered "i want
+  cold" with "hot or iced?", looped on "cold", and called Cold Brew "chocolatey". Python
+  (`taste_profile.py`) now keeps a taste profile and asks seven short questions with answer
+  buttons: hot/iced, coffee or not, strength/bitterness, acidity (bright or smooth), milk,
+  sweetness, flavour. The model only writes a reaction to each answer; Python writes the drink
+  list and tracks which one the customer picks. Cold Brew is tagged smooth and mellow, not chocolatey.
 - Kopi lingo (section 3.4) was left out to keep the café general; it could come back as a future idea.
 
 ---

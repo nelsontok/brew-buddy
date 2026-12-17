@@ -4,25 +4,23 @@ Run with:  streamlit run app.py
 Works on a laptop, a phone browser, or a kiosk screen.
 """
 
+import copy
+
 import streamlit as st
 
 from coffee_bot import (
     CHAT_MODEL,
     CHECK_MODEL,
-    OFF_TOPIC_REPLY,
     WELCOME_MESSAGE,
     BotError,
     build_system_prompt,
     clean_user_input,
     extract_order,
-    find_matches,
-    is_on_topic,
+    handle_turn,
     load_menu,
-    prompt_for_turn,
-    recommend_reply,
-    stream_reply,
-    strip_thinking,
+    new_conversation_state,
 )
+from taste_profile import KNOWS_WHAT_THEY_WANT, QUESTION_BY_KEY
 
 st.set_page_config(page_title="Brew Buddy", page_icon="☕", layout="centered")
 
@@ -30,13 +28,32 @@ st.set_page_config(page_title="Brew Buddy", page_icon="☕", layout="centered")
 def start_new_order() -> None:
     """Reset the chat so the next customer starts fresh."""
     st.session_state.history = [{"role": "assistant", "content": WELCOME_MESSAGE}]
+    st.session_state.convo = new_conversation_state()  # taste profile + which question is next
     st.session_state.pending_order = None  # order shown for the customer to confirm
     st.session_state.order_sent = False
+    st.session_state.tapped = None  # answer button the customer just tapped
 
 
 def add_bot_message(text: str) -> None:
     """Add a fixed (not AI-generated) assistant message to the chat."""
     st.session_state.history.append({"role": "assistant", "content": text})
+
+
+def tap_answer(label: str) -> None:
+    """Remember which answer button was tapped; it is sent as the customer's message."""
+    st.session_state.tapped = label
+
+
+def show_answer_buttons(question_key: str, first_question: bool) -> None:
+    """Show the current question's answers as buttons, three to a row."""
+    labels = list(QUESTION_BY_KEY[question_key]["options"])
+    if first_question:
+        labels.append(KNOWS_WHAT_THEY_WANT)
+    for start in range(0, len(labels), 3):
+        row = st.columns(3)
+        for col, label in zip(row, labels[start:start + 3]):
+            col.button(label, key=f"ans_{question_key}_{label}", on_click=tap_answer, args=(label,),
+                       use_container_width=True)
 
 
 def show_order_card(order: dict, title: str) -> None:
@@ -71,7 +88,7 @@ except BotError as e:
     st.stop()
 
 st.title("☕ Brew Buddy")
-st.caption("Not sure what to order? Tell me what you like and I'll help you build your drink.")
+st.caption("Not sure what to order? Answer a few quick questions and I'll find your drink.")
 
 with st.sidebar:
     st.markdown("### Brew Buddy")
@@ -80,6 +97,8 @@ with st.sidebar:
 
 for message in st.session_state.history:
     show_message(message)
+
+convo = st.session_state.convo
 
 # --- Order sent: show the ticket and stop ---------------------------------
 if st.session_state.order_sent:
@@ -100,12 +119,16 @@ if st.session_state.pending_order:
         add_bot_message("No problem! What would you like to change?")
         st.rerun()
 
-# --- "Ready to order" button (after the customer has said something) -------
-elif len(st.session_state.history) > 1:
+# --- Answer buttons while the bot is asking its questions ------------------
+elif convo["stage"] == "questions" and convo["pending"]:
+    show_answer_buttons(convo["pending"], first_question=len(st.session_state.history) == 1)
+
+# --- "Ready to order" button once drinks have been suggested ---------------
+elif convo["stage"] == "chat" and len(st.session_state.history) > 1:
     if st.button("✅ I'm ready to order", type="primary"):
         try:
             with st.spinner("Writing up your order..."):
-                order = extract_order(model_history(), menu)
+                order = extract_order(model_history(), menu, convo["profile"], convo["chosen"])
         except BotError as e:
             st.error(str(e))
             st.stop()
@@ -113,11 +136,15 @@ elif len(st.session_state.history) > 1:
             st.session_state.pending_order = order
         else:
             add_bot_message("I'm not sure which drink you've picked yet. "
-                            "Tell me a little more and I'll suggest something!")
+                            "Tell me which one you'd like and I'll write it up!")
         st.rerun()
 
-# --- Chat input -------------------------------------------------------------
-user_text = st.chat_input("e.g. I want something cold and sweet, not too strong")
+# --- Customer input: a tapped answer button or typed text -----------------
+typed = st.chat_input("Type your answer, e.g. iced, not too sweet")
+from_button = st.session_state.tapped is not None
+user_text = st.session_state.tapped if from_button else typed
+st.session_state.tapped = None
+
 if user_text is not None:
     try:
         user_text = clean_user_input(user_text)
@@ -126,31 +153,19 @@ if user_text is not None:
         st.stop()
 
     st.session_state.pending_order = None  # the customer kept chatting, so the old card is outdated
-    last_bot_message = st.session_state.history[-1]["content"]
     st.session_state.history.append({"role": "user", "content": user_text})
     show_message(st.session_state.history[-1])
+    saved_convo = copy.deepcopy(convo)  # restored if the AI call fails, so nothing is half-updated
 
     with st.chat_message("assistant", avatar="☕"):
         try:
             with st.spinner("Brewing a reply..."):
-                # Guardrail: off-topic messages get a fixed reply and never reach the chat model.
-                if not is_on_topic(user_text, last_bot_message):
-                    add_bot_message(OFF_TOPIC_REPLY)
-                    st.rerun()
-                # Python picks the best-matching drinks from the menu's flavour tags; the model explains them.
-                matches = find_matches(model_history(), menu)
-                if matches:
-                    # Not streamed: the reply is checked against the matches first, and replaced if it made things up.
-                    raw_reply = recommend_reply(system_prompt, model_history(), menu, matches)
-                    st.markdown(raw_reply)
-                else:
-                    turn_prompt = prompt_for_turn(system_prompt, model_history(), menu)
-                    raw_reply = st.write_stream(stream_reply(turn_prompt, model_history()))
-            reply = strip_thinking(raw_reply if isinstance(raw_reply, str) else "".join(raw_reply))
+                reply = handle_turn(user_text, model_history(), convo, menu, system_prompt, from_button)
             if not reply:
                 raise BotError("Sorry, I didn't get an answer. Could you say that again?")
         except BotError as e:
             st.session_state.history.pop()  # let the customer resend the same message
+            st.session_state.convo = saved_convo
             st.error(str(e))
             st.stop()
 

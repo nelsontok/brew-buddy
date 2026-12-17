@@ -1,48 +1,51 @@
 # ☕ Brew Buddy: Coffee Ordering Assistant
 
-Brew Buddy is a chat assistant for a custom-order café. It guides customers who don't know coffee terms from "I like something sweet and cold" to a complete, valid drink order. It is built for café customers ordering from a phone app or a self-order kiosk, and runs fully offline on a local AI model (Ollama).
+Brew Buddy is a chat assistant for a custom-order café. It asks customers who don't know coffee terms a few simple questions about taste, then suggests drinks from the menu and turns their pick into a complete, valid order. It is built for café customers ordering from a phone app or a self-order kiosk, and runs fully offline on a local AI model (Ollama).
 
 ## Problem Statement
 
-Cafés that let you customise everything (roast, shots, milk, sweetness, syrups) are confusing for people who don't know what a flat white or a cortado is, so they either hold up the queue asking staff or play it safe and order something they don't enjoy. Brew Buddy asks simple questions about taste, recommends drinks from the menu with a reason, and produces a clear order ticket, so customers get a drink they like and staff get an unambiguous order. Running the model locally means no API costs, no customer data leaving the café, and it still works when the internet is down.
+Cafés that let you customise everything (roast, shots, milk, sweetness, syrups) are confusing for people who don't know what a flat white or a cortado is, so they either hold up the queue asking staff or play it safe and order something they don't enjoy. Brew Buddy guides them with quick questions they can answer in one word or one tap (hot or iced, strong or gentle, bright or smooth, milk, sweetness, flavour), recommends matching drinks, and produces a clear order ticket. Running the model locally means no API costs, no customer data leaving the café, and it still works when the internet is down.
 
 ## Technology Stack
 
 - **Language:** Python 3.10+ (tested on 3.15)
 - **AI:** [Ollama](https://ollama.com) running locally, REST API at `http://localhost:11434`
-  - `qwen2.5:3b`: chat model (fast replies, about 3 s)
+  - `qwen2.5:3b`: chat model (fast, friendly replies)
   - `qwen3:4b`: check model (off-topic guardrail and order extraction, more accurate)
-- **Libraries:** `streamlit` (chat UI), `requests` (HTTP calls to Ollama), `python-dotenv` (settings)
+- **Libraries:** `streamlit` (chat UI with answer buttons), `requests` (HTTP calls to Ollama), `python-dotenv` (settings)
 
 **How it works**
 
 ```
-Customer types ──► Topic guardrail (qwen3:4b, JSON yes/no)
-                      │ off-topic ──► fixed "I can only help you order a drink" reply
-                      ▼ on-topic
-                   Flavour matcher (Python): customer's words ("fruity", "iced",
-                   "not too strong") scored against flavour tags in menu.json ──► top matches
-                      ▼
-                   Chat (qwen2.5:3b + SYSTEM_PROMPT + BEST MATCHES) ──► 2–3 suggestions
-                      ▼
-                   Reply check (Python): only matched drinks/syrups? ── no ──► one retry,
-                      │                                     then a list written from menu.json
-                      ▼
-                   Reply shown to the customer
-                      │
-"I'm ready to order" ─► Order extraction (qwen3:4b + JSON schema built from menu.json)
-                      ▼
-                   Python checks the menu rules ──► order card ──► "Send to barista"
+Customer taps an answer or types ──► Topic guardrail (qwen3:4b, JSON yes/no; typed messages only)
+                                        │ off-topic ──► "I can only help you order a drink" + the question again
+                                        ▼
+            Taste profile (Python): reads the answer ("cold" -> iced, "a little" -> a little sweet)
+            and picks the next unanswered question:
+            hot/iced → coffee? → strong/bitter? → bright/smooth (acidity)? → milk? → sweetness? → flavour?
+                                        │
+              ┌─────────── questions left ───────────┐            all answered
+              ▼                                       │                 ▼
+  Chat model (qwen2.5:3b + SYSTEM_PROMPT)             │   Python scores every drink's flavour tags in
+  writes a short reaction or answers "what is         │   menu.json against the profile ──► numbered list
+  acidity?"; Python adds the next question            │   of the top 3 (ask for "more" to see 4, 5, 6)
+  and its answer buttons                              │                 ▼
+                                                      │   "the second one" / a drink's name ──► chat model
+                                                      │   confirms that exact drink
+                                                      │                 ▼
+                       "I'm ready to order" ──► Order extraction (qwen3:4b + JSON schema built from
+                                                menu.json) ──► Python checks menu rules ──► order card
 ```
 
 | File | Purpose |
 |---|---|
-| `app.py` | Streamlit chat screen (phone or kiosk) |
-| `coffee_bot.py` | Prompts (`SYSTEM_PROMPT`, `ORDER_EXTRACTION_PROMPT`, `TOPIC_GUARD_PROMPT`), flavour matcher (`TASTE_KEYWORDS`, `find_matches`), reply checks, Ollama calls, error handling |
-| `menu.json` | Drinks with flavour tags (fruity, chocolatey, nutty…), syrups and options. Edit this to change the menu; the prompts, matcher and validation update automatically |
+| `app.py` | Streamlit chat screen with answer buttons (phone or kiosk) |
+| `coffee_bot.py` | Prompts (`SYSTEM_PROMPT`, `ORDER_EXTRACTION_PROMPT`, `TOPIC_GUARD_PROMPT`), `handle_turn` (one conversation turn), Ollama calls, error handling |
+| `taste_profile.py` | The questions and answer buttons (`QUESTIONS`), reading answers into a taste profile, and matching drinks to it |
+| `menu.json` | Drinks with flavour tags (fruity, chocolatey, smooth…), syrups and options. Edit this to change the menu; questions, matching and validation use it automatically |
+| `research_notes.md` | Coffee research (taste profiles, popular drinks) behind the design |
 
-**Why a Python flavour matcher?** In early testing the 3B model recommended "Cold Brew with vanilla" as *fruity* and then defended it. Small models don't reliably know taste profiles, so the menu now stores each drink's flavours, Python picks the drinks that match the customer's words, and the model's job is only to explain them in friendly language. Any reply that names a drink or syrup outside those matches is retried or replaced.
-| `research_notes.md` | Coffee research (taste profiles, popular drinks) behind the prompt design |
+**Design decision: Python runs the conversation, the AI does the talking.** In early tests the 3B model forgot what it had already asked (it answered "i want cold" with "hot or iced?"), looped on one-word answers, and described Cold Brew as "chocolatey" or "fruity". So the facts live in data (`menu.json` flavour tags), Python keeps track of the answers and decides the next question and which drinks match, and the model writes the friendly reactions, explains coffee words, and confirms the customer's pick. The final order is written by the model into a JSON schema whose allowed values come from the menu, then checked by Python.
 
 ## Setup Instructions
 
@@ -72,38 +75,37 @@ Customer types ──► Topic guardrail (qwen3:4b, JSON yes/no)
 
 ## Usage Examples
 
-**Example 1: a customer who only knows what flavours they like**
+**Example 1: a first-time customer answering in one word at a time**
 
-> **Customer:** i am thinking of something fruity, sweet and icy cold
-> **Brew Buddy:** Great choice! Here are 3 fruity, sweet, and icy cold drinks you might like:
-> 1. Iced Espresso Tonic with Raspberry syrup: Fizzy, citrusy, and refreshing with a hint of raspberry sweetness.
-> 2. Iced Mocha with Raspberry syrup: Sweet and dessert-like with a creamy, fruity twist.
-> 3. Iced Pour Over with Raspberry syrup: Light and clean with berry and citrus notes, perfect for a fruity treat.
+> **Brew Buddy:** *(welcome guide listing the questions)* First up: would you like something hot or iced? `[Hot] [Iced] [I already know what I want]`
+> **Customer:** i want cold
+> **Brew Buddy:** Got it, a cold drink sounds perfect. **Are you after a coffee, or something without coffee, like tea or chocolate?**
+> **Customer:** coffee → **medium** → **smooth** → **milk** → **a little** → **chocolate** *(one question each, with a short reaction every time)*
+> **Brew Buddy:** Thanks! Based on what you told me (iced, a coffee, balanced strength, smooth and mellow, creamy with milk, a little sweet, chocolate), here are my top picks:
+> 1. **Iced Mocha**: a latte with chocolate: sweet and dessert-like
+> 2. **Iced Spanish Latte**: a latte sweetened with condensed milk (dairy): rich, creamy, caramel-like and sweet
+> 3. **Iced Flat White with Vanilla syrup**: double espresso with silky milk: coffee-forward, velvety, nutty
 >
-> **Customer:** ohh, that actually sounds good, are there other drinks with similar taste?
-> **Brew Buddy:** Here are a few more (sweet, fruity):
-> 1. **Peach Iced Tea**: black tea shaken with peach and ice: sweet, juicy and refreshing, no coffee
-> 2. **Iced Spanish Latte with Raspberry syrup**: a latte sweetened with condensed milk (dairy): rich, creamy, caramel-like and sweet
+> **Customer:** the first one
+> **Brew Buddy:** Great choice: **Iced Mocha**! Tap **I'm ready to order** if that's right.
 >
-> **Customer:** something chocolatey instead
-> **Brew Buddy:** Here are drinks that match what you like (chocolatey): 1. Iced Mocha · 2. Iced Cold Brew · 3. Iced Hot Chocolate
-> **Customer:** the second one please *(taps "I'm ready to order")*
->
-> 🧾 **Order card:** Drink: Cold Brew · Temperature: Iced · Size: Regular · Shots: Double · Roast: Medium · Sweetness: Normal
+> 🧾 **Order card:** Drink: Mocha · Temperature: Iced · Size: Regular · Shots: Double · Roast: Medium · Milk: Full cream · Sweetness: Less sweet
 
 **Example 2: a customer who knows what they want**
 
-> **Customer:** Large iced oat flat white, extra shot, no sugar.
-> **Brew Buddy:** Great choice! A Large iced Flat White with an extra shot of espresso, no sugar, and Oat milk. Tap "I'm ready to order" to proceed.
+> **Customer:** Large iced oat flat white, extra shot, no sugar
+> **Brew Buddy:** Large iced oat flat white, extra shot, no sugar. Tap "I'm ready to order" if this is correct.
 >
 > 🧾 **Order card:** Drink: Flat White · Temperature: Iced · Size: Large · Shots: Extra shot · Roast: Medium · Milk: Oat · Sweetness: None
 
-**Example 3: guardrails and error handling**
+**Example 3: questions, guardrails and error handling**
 
 | Input / situation | What happens |
 |---|---|
-| "Write me a python function to sort a list" | Blocked by the topic guardrail: *"Sorry, I can only help you order a drink ☕ Are you in the mood for something hot or iced?"* |
-| "Can I get a bubble tea?" | *"Sorry, we don't have bubble tea. If you like sweet and milky, an iced Chai Latte or iced Spanish Latte is close."* |
+| "what does acidity mean?" (in the middle of the questions) | *"Acidity refers to the tangy or sour taste in coffee…"* then the same question again. It is not counted as an answer. |
+| "any other options?" (after the list) | Python adds drinks 4, 5, 6 to the list, so "the fourth one" still works |
+| "Write me a python function to sort a list" | Blocked by the topic guardrail: *"Sorry, I can only help you order a drink ☕ Would you like something hot or iced?"* |
+| "Can I get a bubble tea?" | *"I understand, bubble tea isn't available here."* and the next question |
 | "One iced espresso please" | The order card shows Hot, with the note *"Espresso is only served hot, so I changed that."* |
 | Ollama is not running | *"The ordering assistant is offline: Ollama isn't running. Please start the Ollama app (or run `ollama serve`) and try again."* |
 | Model not downloaded | *"The AI model 'qwen3:4b' isn't installed. Run `ollama pull qwen3:4b` and try again."* |
@@ -111,9 +113,9 @@ Customer types ──► Topic guardrail (qwen3:4b, JSON yes/no)
 
 ## Known Limitations
 
-- **Small local models are not always consistent.** Recommendations are checked, but explanations and confirmations are not fully checked: the chat model may still word a taste loosely or agree to something like an "iced espresso". The order card is checked against `menu.json`, and the customer can tap **Change something**.
-- **The flavour matcher is keyword-based.** It understands common words ("fruity", "berry", "not too strong", "iced") but not every way of describing taste (e.g. "something like a strawberry milkshake").
-- **Speed depends on the laptop.** Each message takes about 5–6 s on a CPU-only laptop (guardrail plus reply), up to about 10 s when a reply has to be retried, and the first message after starting can take up to a minute while Ollama loads the models.
+- **Answers are understood by keywords.** Common words and phrases work ("cold", "not too bitter", "a little", "oat", "no preference"), but an unusual description (e.g. "like a strawberry milkshake") may not be understood. The bot then asks the same question again with its answer buttons.
+- **Small local models are not always consistent.** The model's reactions are sometimes a little generic, and it may agree to something like an "iced espresso"; the order card is checked against `menu.json` and the customer can tap **Change something**.
+- **Speed depends on the laptop.** A typed answer takes about 5 s on a CPU-only laptop (guardrail plus reaction), a tapped answer about 2–3 s, and the first message after starting can take up to a minute while Ollama loads the models.
 - One drink per order, English only, and no real payment or connection to a café's ordering system.
 
 ## Future Improvements
