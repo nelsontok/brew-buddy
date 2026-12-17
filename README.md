@@ -11,17 +11,21 @@ Cafés that let you customise everything (roast, shots, milk, sweetness, syrups)
 - **Language:** Python 3.10+ (tested on 3.15)
 - **AI:** [Ollama](https://ollama.com) running locally, REST API at `http://localhost:11434`
   - `qwen2.5:3b`: chat model (fast, friendly replies)
-  - `qwen3:4b`: check model (off-topic guardrail and order extraction, more accurate)
+  - `qwen3:4b`: check model (the understanding step and order extraction, more accurate)
 - **Libraries:** `streamlit` (chat UI with answer buttons), `requests` (HTTP calls to Ollama), `python-dotenv` (settings)
 
 **How it works**
 
 ```
-Customer taps an answer or types ──► Topic guardrail (qwen3:4b, JSON yes/no; typed messages only)
+Customer types ──► UNDERSTANDING STEP (qwen3:4b + UNDERSTAND_PROMPT, JSON limited to menu values)
+                    decides what they mean: intent (answer / question / pick / more options /
+                    full order / off-topic) + answers ("boiling outside" -> iced, "didn't sleep" -> strong)
+                    Python checks it: exact keywords win, earlier answers are protected,
+                    list numbers and drink names are resolved by Python
+Customer taps a button ──► meaning is already known (no AI call)
                                         │ off-topic ──► "I can only help you order a drink" + the question again
                                         ▼
-            Taste profile (Python): reads the answer ("cold" -> iced, "a little" -> a little sweet)
-            and picks the next unanswered question:
+            Taste profile (Python): stores the answers and picks the next unanswered question:
             hot/iced → coffee? → strong/bitter? → bright/smooth (acidity)? → milk? → sweetness? → flavour?
                                         │
               ┌─────────── questions left ───────────┐            all answered
@@ -40,12 +44,14 @@ Customer taps an answer or types ──► Topic guardrail (qwen3:4b, JSON yes/n
 | File | Purpose |
 |---|---|
 | `app.py` | Streamlit chat screen with answer buttons (phone or kiosk) |
-| `coffee_bot.py` | Prompts (`SYSTEM_PROMPT`, `ORDER_EXTRACTION_PROMPT`, `TOPIC_GUARD_PROMPT`), `handle_turn` (one conversation turn), Ollama calls, error handling |
+| `coffee_bot.py` | Prompts (`SYSTEM_PROMPT`, `UNDERSTAND_PROMPT`, `ORDER_EXTRACTION_PROMPT`), `understand_message` + `check_meaning` (the understanding step), `handle_turn` (one conversation turn), Ollama calls, error handling |
 | `taste_profile.py` | The questions and answer buttons (`QUESTIONS`), reading answers into a taste profile, and matching drinks to it |
 | `menu.json` | Drinks with flavour tags (fruity, chocolatey, smooth…), syrups and options. Edit this to change the menu; questions, matching and validation use it automatically |
 | `research_notes.md` | Coffee research (taste profiles, popular drinks) behind the design |
 
 **Design decision: Python runs the conversation, the AI does the talking.** In early tests the 3B model forgot what it had already asked (it answered "i want cold" with "hot or iced?"), looped on one-word answers, and described Cold Brew as "chocolatey" or "fruity". So the facts live in data (`menu.json` flavour tags), Python keeps track of the answers and decides the next question and which drinks match, and the model writes the friendly reactions, explains coffee words, and confirms the customer's pick. The final order is written by the model into a JSON schema whose allowed values come from the menu, then checked by Python.
+
+**Design decision: the AI decides what the customer means before replying.** Keyword rules alone can't understand "it's boiling outside" or "I didn't sleep at all", so every typed message first goes through an understanding step: the check model reads it with the context (the question just asked, what we already know, the drinks just listed) and returns its decision as JSON whose values are limited to the menu and the question options. In testing it got 12 of 15 brand-new phrasings right and caught every off-topic message. Where the 4B model was unreliable (it once read "hazelnut" as chocolate, and "the second one" as a drink that wasn't listed), Python checks the decision: exact keywords win when they match, earlier answers can't be silently changed, and list numbers and drink names are resolved by Python. The sidebar shows **🧠 What the AI understood** for every message.
 
 ## Setup Instructions
 
@@ -113,9 +119,9 @@ Customer taps an answer or types ──► Topic guardrail (qwen3:4b, JSON yes/n
 
 ## Known Limitations
 
-- **Answers are understood by keywords.** Common words and phrases work ("cold", "not too bitter", "a little", "oat", "no preference"), but an unusual description (e.g. "like a strawberry milkshake") may not be understood. The bot then asks the same question again with its answer buttons.
+- **The understanding step is a small 4B model, so it is sometimes wrong.** In testing it misread about 1 in 5 new phrasings on its own (e.g. "dairy makes me sick" as "no milk"); the Python checks fix the common cases, but an unusual description can still be misread. The sidebar shows what it understood, and the customer can correct it by typing again.
 - **Small local models are not always consistent.** The model's reactions are sometimes a little generic, and it may agree to something like an "iced espresso"; the order card is checked against `menu.json` and the customer can tap **Change something**.
-- **Speed depends on the laptop.** A typed answer takes about 5 s on a CPU-only laptop (guardrail plus reaction), a tapped answer about 2–3 s, and the first message after starting can take up to a minute while Ollama loads the models.
+- **Speed depends on the laptop.** A typed answer takes about 6 s on a CPU-only laptop (understanding step plus reaction), a tapped answer about 2–3 s, and the first message after starting can take up to a minute while Ollama loads the models.
 - One drink per order, English only, and no real payment or connection to a café's ordering system.
 
 ## Future Improvements

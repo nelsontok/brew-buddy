@@ -94,6 +94,17 @@ with st.sidebar:
     st.markdown("### Brew Buddy")
     st.caption(f"Running locally with Ollama · chat `{CHAT_MODEL}` · checks `{CHECK_MODEL}`")
     st.button("🔄 Start a new order", on_click=start_new_order, use_container_width=True)
+    meaning = st.session_state.convo.get("last_meaning")
+    if meaning:
+        with st.expander("🧠 What the AI understood", expanded=True):
+            understood = {k: v for k, v in meaning["slots"].items() if v != "unknown"}
+            st.markdown(f"**Intent:** {meaning['intent']}")
+            if understood:
+                st.markdown("**Answers:** " + ", ".join(f"{k} = {v}" for k, v in understood.items()))
+            if meaning.get("drink") not in (None, "none"):
+                st.markdown(f"**Drink:** {meaning['drink']}")
+            if meaning.get("pick_number"):
+                st.markdown(f"**List number:** {meaning['pick_number']}")
 
 for message in st.session_state.history:
     show_message(message)

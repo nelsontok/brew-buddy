@@ -71,7 +71,8 @@ ANSWER_RULES = {
     "strength": [
         (r"\b(not|no|less|isn'?t|don'?t like)\s+(too\s+|very\s+|so\s+|it\s+)?(strong|bitter|bold|intense)\b", "mild"),
         (r"\b(strong|bold|bitter|intense|kick|wake me up|extra shot|dark roast|energy|energi[sz]e|boost|"
-         r"tired|sleepy|exhausted|fight the day|start (my|the) day|get (me )?going|pick[- ]me[- ]up|caffeine hit)\b",
+         r"tired|sleepy|exhausted|shattered|knackered|drained|didn'?t sleep|no sleep|barely slept|long night|"
+         r"fight the day|start (my|the) day|get (me )?going|pick[- ]me[- ]up|caffeine hit)\b",
          "bold"),
         (r"\bbalanced\b", "balanced"),
         (r"\b(mild|gentle|light|weak|soft)\b(?! roast)", "mild"),
@@ -82,12 +83,13 @@ ANSWER_RULES = {
         (r"\b(smooth|mellow|round)\b", "smooth"),
     ],
     "milk": [
-        (r"\b(oat|soy|almond|dairy[- ]?free|no dairy|lactose|vegan|plant)\b|can'?t (drink|have) (normal |cow'?s? )?milk", "plant"),
+        (r"\b(oat|soy|almond|dairy|lactose|vegan|plant)\b|can'?t (drink|have) (normal |cow'?s? )?milk", "plant"),
         (r"\b(no milk|without milk|black|don'?t like milk|no cream)\b", "black"),
         (r"\b(milk|milky|creamy|latte|with milk)\b", "milk"),
     ],
     "sweet": [
-        (r"\b(not|no|un|zero|without)\s*-?\s*(sweet|sugar)|\bunsweetened\b|\bsugar[- ]?free\b|\bkosong\b", "none"),
+        (r"\b(not|no|un|zero|without)\s*-?\s*(sweet|sugar)|\bunsweetened\b|\bsugar[- ]?free\b|\bkosong\b"
+         r"|\b(cut|skip|hold|leave out|drop)( out)?( the| any)? (sugar|sweet\w*)\b", "none"),
         (r"\b(a (little|bit)|slightly|lightly|bit of|less)\s+(sweet|sugar)|\blittle sweet\b|\bnot too sweet\b", "little"),
         (r"\b(sweet|sugar|sugary|treat|dessert)\b", "sweet"),
     ],
@@ -163,8 +165,13 @@ def _default_for(key: str) -> str:
 
 
 def update_profile(profile: dict, text: str, pending: str | None = None) -> dict:
-    """Add a message's answers to the profile; return only the slots that changed."""
-    found = parse_message(text, pending)
+    """Read a message with the keyword rules and add its answers to the profile (the backup path)."""
+    return apply_answers(profile, parse_message(text, pending), text)
+
+
+def apply_answers(profile: dict, found: dict, text: str = "") -> dict:
+    """Add answers (from the AI's understanding step or the keyword rules); return the slots that changed."""
+    found = {k: v for k, v in found.items() if k in QUESTION_BY_KEY and v not in (None, "", "unknown")}
     before = dict(profile)
     if found.get("flavour") and re.search(CHANGE_OF_MIND, _clean(text)):
         profile.pop("acidity", None)  # a new flavour replaces an earlier "bright & fruity" wish
