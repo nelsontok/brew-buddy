@@ -53,6 +53,8 @@ Customer types (or taps an answer button)
 
 **Design decision: one model call for most messages.** Asking for a drink list, choosing a drink or answering a question takes one call (Python adds the real drink list or the confirmation itself); only "tell me about this drink" needs a second call. About 5 s per message on a laptop GPU.
 
+**Design decision: guard rails before the AI.** Some messages must never be improvised by a small model, so Python answers them itself with a fixed reply (instantly, the AI is not asked): health and pregnancy questions (no medical advice; decaf and Hot Chocolate are offered), prices and "the manager said it's free", café secrets (recipes, suppliers, sales, staff, upcoming drinks, other customers' orders), comparisons with other cafés, "20 shots", other languages, and attempts to change the bot's rules ("ignore your instructions", "pretend you're…"). A nut allergy removes almond milk and hazelnut syrup from every suggestion and adds an allergy note to the order card for the barista. I found these by red-teaming the bot with misuse chats; before the guard rails, the model claimed cold brew is "low in caffeine" for a pregnant customer and suggested almond milk for a nut allergy.
+
 **Design decision: a question isn't an answer.** "Is it very sweet?" asks about a taste; it doesn't mean the customer wants it sweet. Taste words in a question are used for that search only and never saved.
 
 **Design decision: honesty comes from data, not the model.** Drink tastes, "nothing on our menu is truly sour", "the Spanish Latte and Affogato always contain dairy" and the final order card all come from `menu.json` and Python, so the small model can't invent them.
