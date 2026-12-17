@@ -1,9 +1,10 @@
-"""Brew Buddy: the guided question flow and drink matching.
+"""Brew Buddy: the taste profile and drink matching (the facts the AI works from).
 
 The customer's answers are kept in a "taste profile" (a dict of slots such as temp, milk, sweet).
-Python decides which question to ask next, so the chat never repeats a question or loops on
-one-word answers like "cold". When the profile is complete, profile_matches() scores every
-drink in menu.json against it. The AI model only phrases the questions and explains the matches.
+Each turn, Python tells the AI what is already known, which topics are still to ask, and which
+menu drinks match best (profile_matches scores every drink in menu.json). The AI holds the
+conversation; these functions keep it grounded in the real menu. The keyword rules here are a
+safety net that double-checks what the AI understood.
 """
 
 import re
@@ -70,7 +71,8 @@ ANSWER_RULES = {
     ],
     "strength": [
         (r"\b(not|no|less|isn'?t|don'?t like)\s+(too\s+|very\s+|so\s+|it\s+)?(strong|bitter|bold|intense)\b", "mild"),
-        (r"\b(strong|bold|bitter|intense|kick|wake me up|extra shot|dark roast|energy|energi[sz]e|boost|"
+        (r"\b(strong|stronger|strongest|bold|bolder|bitter|intense|kick|powerful|more coffee (taste|flavou?r)|"
+         r"wake me up|extra shot|dark roast|energy|energi[sz]e|boost|"
          r"tired|sleepy|exhausted|shattered|knackered|drained|didn'?t sleep|no sleep|barely slept|long night|"
          r"fight the day|start (my|the) day|get (me )?going|pick[- ]me[- ]up|caffeine hit)\b",
          "bold"),
@@ -78,8 +80,8 @@ ANSWER_RULES = {
         (r"\b(mild|gentle|light|weak|soft)\b(?! roast)", "mild"),
     ],
     "acidity": [
-        (r"\b(not|no|less|don'?t like)\s+(too\s+)?(sour|acidic|tangy|acid|bright)\b|\blow[- ]acid", "smooth"),
-        (r"\b(bright|tangy|fruity|fruit|citrus|acidic|acidity|sour|zesty|berry|light roast)\b", "bright"),
+        (r"\b(not|no|less|don'?t like)\s+(too\s+)?(sour\w*|acid\w*|tang\w*|bright)\b|\blow[- ]acid", "smooth"),
+        (r"\b(bright|tang\w*|fruity|fruit|citrus|acid\w*|sour\w*|zesty|berry|light roast)\b", "bright"),
         (r"\b(smooth|mellow|round)\b", "smooth"),
     ],
     "milk": [
@@ -196,9 +198,64 @@ def next_question(profile: dict) -> dict | None:
     return None
 
 
+def remaining_questions(profile: dict) -> list[dict]:
+    """All questions not answered yet, in order (skipping ones that won't apply, e.g. coffee strength for tea)."""
+    pretend, remaining = dict(profile), []
+    while (q := next_question(pretend)):
+        remaining.append(q)
+        pretend[q["key"]] = list(q["options"].values())[0]
+    return remaining
+
+
 def describe(slots: dict) -> str:
     """Write slots as plain words, e.g. 'iced, a coffee, a little sweet'."""
     return ", ".join(VALUE_WORDS[k][v] for k, v in slots.items() if v in VALUE_WORDS.get(k, {}))
+
+
+# Flavour tag a taste answer is looking for (acidity "bright" means the drink should taste fruity/tangy).
+WANTED_TAG = {("acidity", "bright"): "fruity", ("flavour", "chocolatey"): "chocolatey",
+              ("flavour", "dessert"): "dessert", ("flavour", "nutty"): "nutty",
+              ("flavour", "fruity"): "fruity", ("flavour", "spiced"): "spiced"}
+# A topping that can add a flavour no coffee has on its own.
+FLAVOUR_EXTRAS = {"spiced": "Cinnamon"}
+
+
+def drinks_with(tag: str, menu: dict, profile: dict | None = None) -> list[dict]:
+    """Menu drinks whose own taste has this flavour tag, optionally only those that fit hot/iced and coffee."""
+    profile = profile or {}
+    found = []
+    for d in menu["drinks"]:
+        if tag not in d["flavours"]:
+            continue
+        if profile.get("temp") and profile["temp"] not in d["temps"]:
+            continue
+        if profile.get("coffee") == "yes" and d["category"] == NON_COFFEE:
+            continue
+        if profile.get("coffee") == "no" and d["category"] != NON_COFFEE:
+            continue
+        found.append(d)
+    return found
+
+
+def profile_gaps(profile: dict, picks: list[dict], menu: dict) -> list[str]:
+    """Say honestly when a wished-for flavour isn't really in any of the picks (e.g. a spiced coffee)."""
+    notes = []
+    for (key, value), tag in WANTED_TAG.items():
+        if profile.get(key) != value:
+            continue
+        if any(tag in next(d for d in menu["drinks"] if d["name"] == p["name"])["flavours"] for p in picks):
+            continue
+        kind = "coffee" if profile.get("coffee") == "yes" else "drink"
+        word = VALUE_WORDS[key][value]
+        note = f"We don't have a {word} {kind} that also fits everything else"
+        elsewhere = [d["name"] for d in drinks_with(tag, menu)]
+        extra = FLAVOUR_EXTRAS.get(tag)
+        if extra and profile.get("coffee") == "yes":
+            note += f", but you can add {extra.lower()} on top of any of these"
+        elif elsewhere:
+            note += f" (our {word} drinks are: {', '.join(elsewhere)})"
+        notes.append(note + ".")
+    return notes
 
 
 def profile_matches(profile: dict, menu: dict, limit: int = 5) -> list[dict]:
@@ -260,10 +317,14 @@ def profile_matches(profile: dict, menu: dict, limit: int = 5) -> list[dict]:
         # A syrup can add a missing flavour to a coffee (e.g. Raspberry makes a Latte fruity),
         # but never one that brings in something the customer wants to avoid.
         syrup, syrup_adds, missing = None, [], {t for t in want if t not in flavours}
+        syrup_wants = set(want)
+        if flavour != "fruity":
+            missing.discard("fruity")  # "bright" comes from the beans (light roast), not from a fruit syrup
+            syrup_wants.discard("fruity")
         if missing and drink["category"] != NON_COFFEE and drink["name"] != "Espresso":
             usable = [(name, set(tags)) for name, tags in menu["syrups"].items() if not set(tags) & avoid]
             if usable:
-                name, tags = max(usable, key=lambda s: (sum(want.get(t, 0) for t in missing & s[1]), len(set(want) & s[1])))
+                name, tags = max(usable, key=lambda s: (sum(want.get(t, 0) for t in missing & s[1]), len(syrup_wants & s[1])))
                 if missing & tags:
                     syrup, syrup_adds = name, sorted(missing & tags)
                     score += 0.5 * sum(want[t] for t in missing & tags)
