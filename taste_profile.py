@@ -59,7 +59,8 @@ VALUE_WORDS = {
 # Everyday words -> slot values. Checked in order; negative phrases come first.
 ANSWER_RULES = {
     "temp": [
-        (r"\b(iced|icy|cold|chilled|cool|frozen)\b|\bice\b(?! cream)|\bhot (day|today|weather)\b|\bit'?s (so )?hot\b", "Iced"),
+        (r"\b(iced|icy|cold|chilled|cool|frozen|refreshing|heat|heatwave|sweaty|sweating|scorching)\b"
+         r"|\bice\b(?! cream)|\bhot (day|today|weather|outside)\b|\bit'?s (so |really )?hot\b", "Iced"),
         (r"\b(hot|warm|warming)\b", "Hot"),
     ],
     "coffee": [
@@ -164,11 +165,16 @@ def _default_for(key: str) -> str:
 def update_profile(profile: dict, text: str, pending: str | None = None) -> dict:
     """Add a message's answers to the profile; return only the slots that changed."""
     found = parse_message(text, pending)
+    before = dict(profile)
     if found.get("flavour") and re.search(CHANGE_OF_MIND, _clean(text)):
         profile.pop("acidity", None)  # a new flavour replaces an earlier "bright & fruity" wish
-    changed = {k: v for k, v in found.items() if profile.get(k) != v}
     profile.update(found)
-    return changed
+    if profile.get("coffee") == "no":
+        # Coffee strength and acidity don't apply to tea or chocolate, so don't keep them.
+        for key in ("strength", "acidity"):
+            profile.pop(key, None)
+            found.pop(key, None)
+    return {k: v for k, v in found.items() if before.get(k) != v}
 
 
 def next_question(profile: dict) -> dict | None:

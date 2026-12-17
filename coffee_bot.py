@@ -215,7 +215,7 @@ def prompt_for_turn(system_prompt: str, history: list[dict], profile: dict,
 
 
 def ask_question_reply(system_prompt: str, history: list[dict], menu: dict, profile: dict,
-                       question: dict, changed: dict) -> str:
+                       question: dict, changed: dict, still_pending: bool = False) -> str:
     """The model writes a short reaction (or answers the customer's question); Python adds the next question.
 
     The question itself is always the one taste_profile.py chose, so the chat can't ask the wrong
@@ -226,13 +226,18 @@ def ask_question_reply(system_prompt: str, history: list[dict], menu: dict, prof
     latest_user = next((m["content"] for m in reversed(history) if m["role"] == "user"), "")
     is_question = "?" in latest_user or re.match(r"\s*(what|how|why|which|is|does|can|do)\b", latest_user.lower())
     if not changed and not is_question:
-        repeated = parse_message(latest_user, question["key"])  # e.g. "strong" again, already noted
+        # e.g. "strong" again: already noted, so say so instead of "didn't catch that".
+        repeated = {k: v for k, v in parse_message(latest_user, question["key"]).items() if profile.get(k) == v}
         if repeated:
             return f"Yes, {describe(repeated)}, noted!\n\n**{question['ask']}**"
-        return ("Sorry, I didn't quite catch that. You can tap one of the answers below, or tell me in a few words."
+        return ("Sorry, I didn't quite catch that. Could you pick an answer, or say it another way?"
                 f"\n\n**{question['ask']}**")
 
-    reaction = get_reply(prompt_for_turn(system_prompt, history, profile, question=question, changed=changed), history)
+    prompt = prompt_for_turn(system_prompt, history, profile, question=question, changed=changed)
+    if still_pending and not is_question:
+        prompt += (f" Their message did not answer the question about {question['topic']}, so after reacting, "
+                   f"say briefly that you still need to know about {question['topic']}.")
+    reaction = get_reply(prompt, history)
     allowed_drinks = _drinks_mentioned(latest_user, menu)
     # Words that would claim an answer the customer hasn't given yet (e.g. "hot" before the hot-or-iced question).
     unanswered = {"temp": r"\b(hot|iced|ice|cold|warm|chilled)\b", "milk": r"\b(milk|oat|soy|almond|creamy|black)\b",
@@ -243,6 +248,7 @@ def ask_question_reply(system_prompt: str, history: list[dict], menu: dict, prof
         lowered = sentence.lower()
         if (not sentence or "?" in sentence or _drinks_mentioned(sentence, menu) - allowed_drinks
                 or ("roast" in lowered and "roast" not in latest_user.lower())
+                or re.search(r"\b(tap|click|button|below|choose from|get started)\b", lowered)
                 or (not is_question and any(re.search(p, lowered) for p in blocked))):
             continue
         kept.append(sentence)
@@ -258,7 +264,33 @@ def new_conversation_state() -> dict:
     `shown` is the list of drinks most recently suggested (in order), and `chosen` is the
     drink the customer picked from it, so "the second one" always means the right drink.
     """
-    return {"profile": {}, "stage": "questions", "pending": "temp", "shown": [], "chosen": None}
+    return {"profile": {}, "stage": "questions", "pending": "temp", "shown": [], "chosen": None,
+            "considering": None}
+
+
+# "Can you explain more on iced chai latte", "what's a cortado", "tell me about the mocha".
+INFO_REQUEST = re.compile(r"\b(explain|describe|tell me (more )?about|what'?s|what is|what are|more (about|on|info)"
+                          r"|taste like|how does|what does|is it|info)\b")
+YES_PICK = re.compile(r"^\s*(yes|yeah|yep|yup|sure|ok|okay|sounds good|i'?ll (take|have) (it|that)|let'?s do it"
+                      r"|that one|go for it|perfect)\b")
+
+
+def describe_drink_reply(system_prompt: str, history: list[dict], menu: dict, state: dict, name: str) -> str:
+    """Explain one drink using only its taste from menu.json, then ask if they'd like it."""
+    drink = next(d for d in menu["drinks"] if d["name"] == name)
+    listed = next((d for d in state.get("shown", []) if d["name"] == name), None)
+    temp = state["profile"].get("temp")
+    pick = listed or {"name": name, "temp": temp if temp in drink["temps"] else drink["temps"][0], "syrup": None}
+    state["considering"] = dict(pick)
+    label = _drink_label(pick)
+    prompt = prompt_for_turn(system_prompt, history, state["profile"])
+    prompt += (f"\n\nTHE CUSTOMER ASKED ABOUT: {label}. Its taste from the MENU: {drink['taste']}. "
+               "Explain it in two short, simple sentences using only that (and the syrup, if any), "
+               "then ask if they'd like to order it. Do not mention any other drink.")
+    reply = get_reply(prompt, history)
+    if _drinks_mentioned(reply, menu) - {name} or "|" in reply:
+        reply = f"**{label}** is {drink['taste']}. Would you like to order it?"
+    return reply
 
 
 def _drinks_in_order(text: str, menu: dict) -> list[str]:
@@ -275,6 +307,8 @@ def _drinks_in_order(text: str, menu: dict) -> list[str]:
 def detect_choice(text: str, state: dict, menu: dict) -> dict | None:
     """Work out which drink the customer picked: "the second one", "number 1", or a drink's name."""
     shown, lowered = state.get("shown", []), text.lower()
+    if state.get("considering") and YES_PICK.search(lowered):  # "yes" after "Would you like to order it?"
+        return dict(state["considering"])
     words = ["first", "second", "third", "fourth", "fifth", "sixth"]
     for index, word in enumerate(words):
         number = str(index + 1)
@@ -364,20 +398,34 @@ def handle_turn(text: str, history: list[dict], state: dict, menu: dict, system_
         state["stage"], state["pending"] = "chat", None
         return "Great! What would you like? You can say it like “large iced oat latte, less sweet”."
 
-    # "What does acidity mean?" is a question about a word, not an answer: don't record it.
-    asks_meaning = re.match(r"\s*(what|how|why)\b", text.lower())
+    # "What does acidity mean?" or "explain the chai latte" asks for information: it is not an answer.
+    asks_meaning = re.match(r"\s*(what|how|why)\b", text.lower()) or INFO_REQUEST.search(text.lower())
+    named = _drinks_in_order(text, menu)
+    if asks_meaning and named:
+        reply = describe_drink_reply(system_prompt, history, menu, state, named[0])
+        if state["stage"] == "questions" and pending_q:
+            reply += f"\n\nOr let's keep going: **{pending_q['ask']}**"
+        return reply
+    if state.get("considering") and YES_PICK.search(text.lower()) and not named:
+        # "yes" right after "Would you like to order it?": that's their pick, even mid-questions.
+        state["chosen"], state["considering"] = state["considering"], None
+        state["stage"], state["pending"] = "chat", None
+        return confirm_reply(system_prompt, history, menu, state)
     changed = {} if asks_meaning else update_profile(state["profile"], text, state["pending"])
 
     # 1. Still asking questions: the model reacts, Python adds the next question.
     first_list = False
     if state["stage"] == "questions":
-        if _drinks_mentioned(text, menu) and not ("?" in text or asks_meaning):
+        if named and not ("?" in text or asks_meaning):
             state["stage"], state["pending"] = "chat", None  # they already know which drink they want
         else:
+            previous = state["pending"]
             question = next_question(state["profile"])
             if question:
                 state["pending"] = question["key"]
-                return ask_question_reply(system_prompt, history, menu, state["profile"], question, changed)
+                still_pending = question["key"] == previous and bool(changed)
+                return ask_question_reply(system_prompt, history, menu, state["profile"], question, changed,
+                                          still_pending)
             state["stage"], state["pending"], first_list = "chat", None, True
 
     # 2. Picking a drink ("the second one", a drink's name) or adjusting it ("make it iced").
