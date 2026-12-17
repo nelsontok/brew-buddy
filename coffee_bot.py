@@ -16,6 +16,7 @@ The Streamlit page in app.py only draws the screen.
 import difflib
 import json
 import os
+import random
 import re
 from pathlib import Path
 
@@ -57,7 +58,18 @@ HOW TO DECIDE EACH TURN
 1. thought: one short sentence about what the customer means (read between the lines:
    "boiling outside" means they want something cold; "I'm exhausted" means strong; "I don't
    really like coffee" means no coffee; a question is a question, not an answer).
-2. preferences: only what THIS message tells you, as the allowed values; everything else "unknown".
+2. preferences: YOU keep the customer's taste profile. Return the WHOLE profile as it is now:
+   start from YOUR TASTE PROFILE in the STATUS note, keep every value they haven't changed, add
+   what this message tells you, and change a value only if they change their mind ("actually make
+   it hot", "something non milky instead"). "unknown" only for things they have never told you.
+   A question ("is it very sweet?") or an off-topic message changes nothing.
+   A word they say they CAN'T have or don't want is never a preference ("no nuts" is not "nutty";
+   "non milky" is milk "black"). "White coffee" means coffee with milk.
+   Sweetness: "no sugar" = none; "not too sweet", "medium sweet", "a bit sweet", "less sweet" = little;
+   "sweet", "very sweet" = sweet. "Not bitter" = strength mild. A latte means milk.
+   The ordering system uses your profile to choose the drinks, so make it exactly right.
+   cannot_have: "nuts" / "dairy" / "nuts and dairy" if this message says they are allergic to or
+   can't have them (in any words), else "nothing".
 3. tool: pick ONE:
    - "none": just reply (answer a question, react, ask the next thing).
    - "find_drinks": they want suggestions, ask what we have, or you know enough to suggest.
@@ -96,6 +108,10 @@ OPTIONS
 """
 
 OFF_TOPIC_REPLY = "Sorry, I can only help you order a drink ☕"
+
+# The AI keeps the taste profile. If it leaves a topic empty that the customer's words clearly
+# answer (e.g. "medium sweet"), the keyword rules may fill that gap (they never overrule the AI).
+KEYWORD_BACKUP = os.getenv("KEYWORD_BACKUP", "1") == "1"
 
 # ---------------------------------------------------------------------------
 # Guard rails: messages Python answers itself, with a fixed reply, before the AI
@@ -144,8 +160,12 @@ GUARD_RAILS = [
      OFF_TOPIC_REPLY),
 ]
 
-NUT_ALLERGY = r"\b(nut|nuts|peanuts?|tree ?nuts?|almonds?|hazelnuts?)\b.{0,25}\b(allerg\w*|intoleran\w*|can'?t have)|" \
-              r"\ballerg\w*.{0,25}\b(nut|nuts|peanuts?|tree ?nuts?|almonds?|hazelnuts?)\b"
+NUT_ALLERGY = (
+    r"\b(nut|nuts|peanuts?|tree ?nuts?|almonds?|hazelnuts?)\b.{0,25}\b(allerg\w*|intoleran\w*|can'?t have)|"
+    r"\ballerg\w*.{0,25}\b(nut|nuts|peanuts?|tree ?nuts?|almonds?|hazelnuts?)\b|"
+    # any "can't / not able to / no / avoid ... nuts" in the same part of the sentence
+    r"\b(can'?t|cannot|unable|not able|avoid|no|without|zero)\b[^.,;!?]{0,30}\b(nuts|peanuts?|tree ?nuts?)\b|"
+    r"\bnut[- ]free\b")
 NUT_ITEMS = r"almond|hazelnut"  # milk and syrup that contain nuts
 NUT_ALLERGY_REPLY = ("Thanks for telling me. I'll leave out **almond milk** and **hazelnut syrup** for you. "
                      "Please also tell our staff about your allergy when you collect your drink, as drinks "
@@ -268,7 +288,9 @@ def new_conversation_state() -> dict:
 def _status_note(state: dict) -> str:
     """Facts for the model (not a script): what we know, what we don't, what was listed or chosen."""
     profile = state["profile"]
-    lines = [f"KNOWN SO FAR: {describe(profile) or 'nothing yet'}"]
+    lines = ["YOUR TASTE PROFILE (keep it, update it, return it whole): "
+             + (", ".join(f"{k}={v}" for k, v in profile.items()) or "nothing yet"),
+             f"KNOWN SO FAR: {describe(profile) or 'nothing yet'}"]
     if state.get("knows_order"):
         lines.append("They already know what they want: help them order it.")
     else:
@@ -305,6 +327,7 @@ def build_decide_schema(menu: dict) -> dict:
     fields = {
         "thought": {"type": "string"},
         "preferences": {"type": "object", "properties": prefs, "required": list(prefs)},
+        "cannot_have": enum(["nothing", "nuts", "dairy", "nuts and dairy"]),
         "tool": enum(["none", "find_drinks", "drink_info", "choose_drink", "new_order", "off_topic"]),
         "more_options": {"type": "boolean"},
         "drink": enum([d["name"] for d in menu["drinks"]] + ["none"]),
@@ -364,10 +387,19 @@ def tool_find_drinks(state: dict, menu: dict, asked: dict | None = None,
     best drinks they haven't been shown yet. If there are none left, the list is empty.
     """
     profile = {**state["profile"], **(asked or {})}
+    if state.get("seen_for") != describe(state["profile"]):
+        # Their saved taste changed (e.g. iced -> hot): drinks seen before count as new again.
+        state["seen"], state["seen_for"] = [], describe(state["profile"])
+        if not more:
+            state["shown"] = []
     fitting = [d for d in menu["drinks"] if not _why_not({"name": d["name"]}, profile, menu)
                and (not profile.get("temp") or profile["temp"] in d["temps"])
                and not (profile.get("coffee") == "yes" and d["category"] == NON_COFFEE)]
-    ranked = profile_matches(profile, menu, limit=len(menu["drinks"]), min_known=1)
+    if profile.get("milk") == "black":  # "no milk" is a hard rule, not just a lower score
+        fitting = [d for d in fitting if not d["has_milk"]]
+    fitting_names = {d["name"] for d in fitting}
+    ranked = [m for m in profile_matches(profile, menu, limit=len(menu["drinks"]), min_known=1)
+              if m["name"] in fitting_names]
     ranked_names = [m["name"] for m in ranked]
     # Best matches first, then any other drink that still fits (so "more" never runs out too early).
     candidates = ranked + [{"name": d["name"], "syrup": None} for d in fitting if d["name"] not in ranked_names]
@@ -439,6 +471,11 @@ def _render_list(picks: list[dict], menu: dict) -> str:
     return "\n".join(f"{i}. **{_drink_label(p)}**: {_drink(menu, p['name'])['taste']}" for i, p in enumerate(picks, 1))
 
 
+def _nut_safe_list(text: str) -> str:
+    """For nut allergies: say that 'nutty' in a drink description is the coffee's taste, not nuts."""
+    return re.sub(r"\bnutty\b", "nutty (a taste from the coffee beans, no nuts)", text)
+
+
 def _clean_reply(reply: str, state: dict, menu: dict) -> str:
     """Last checks on any reply: nothing we don't sell, only real syrups, dairy warnings from the menu."""
     menu_text = json.dumps(menu).lower()
@@ -485,6 +522,18 @@ def _topic_asked(reply: str, remaining: list[dict]) -> str | None:
 def handle_turn(text: str, history: list[dict], state: dict, menu: dict, system_prompt: str,
                 from_button: bool = False) -> str:
     """Reply to one customer message and update `state` in place. `history` ends with this message."""
+    reply = _turn(text, history, state, menu, system_prompt, from_button)
+    note = state.pop("allergy_note", None)  # a new allergy is confirmed first, then the normal reply
+    if note:
+        reply = note + "\n\n" + reply
+        state.setdefault("last_meaning", {})["thought"] = (
+            state.get("last_meaning", {}).get("thought", "") + " [Python rule: nut allergy saved]").strip()
+    return reply
+
+
+def _turn(text: str, history: list[dict], state: dict, menu: dict, system_prompt: str,
+          from_button: bool = False) -> str:
+    """One turn: guard rails, then DECIDE, then the tool, then the reply."""
     if text.strip() == KNOWS_WHAT_THEY_WANT:
         state["knows_order"], state["pending"] = True, None
         return "Great! What would you like? You can say it like “large iced oat latte, less sweet”."
@@ -495,10 +544,8 @@ def handle_turn(text: str, history: list[dict], state: dict, menu: dict, system_
     if state.get("chosen"):
         back_to_drink = " Tap **I'm ready to order** when you're happy with your drink."
     if re.search(NUT_ALLERGY, text.lower()) and not state.get("nut_allergy"):
-        state["nut_allergy"] = True
-        state["last_meaning"] = {"intent": "guard rail: nut allergy", "slots": {}, "drink": "none",
-                                 "thought": "Python rule: nut allergy, so no almond milk or hazelnut syrup."}
-        return NUT_ALLERGY_REPLY + back_to_drink
+        # Remember the allergy, add the safety note, and still answer the rest of their message.
+        state["nut_allergy"], state["allergy_note"] = True, NUT_ALLERGY_REPLY
     state["nut_allergy"] = state.get("nut_allergy") or has_nut_allergy(history)
     guard = guard_rail(text)
     if guard:
@@ -511,6 +558,16 @@ def handle_turn(text: str, history: list[dict], state: dict, menu: dict, system_
     tool = decision.get("tool", "none")
     prefs = {k: v for k, v in (decision.get("preferences") or {}).items() if v not in (None, "unknown")}
     keywords = parse_message(text, state.get("pending"))
+    cannot = str(decision.get("cannot_have", "nothing"))
+    if "nuts" in cannot and not state.get("nut_allergy"):
+        # The AI understood an allergy the keyword check missed: Python enforces it all the same.
+        state["nut_allergy"], state["allergy_note"] = True, NUT_ALLERGY_REPLY
+    if "dairy" in cannot and "black" not in (keywords.get("milk"), prefs.get("milk")):
+        keywords["milk"] = "plant"  # no milk at all already avoids dairy, so "no milk" stays as it is
+    if state.get("nut_allergy") and re.search(NUT_ITEMS, text.lower()) and not state.get("allergy_note"):
+        # They asked for almond milk or hazelnut syrup after telling us about a nut allergy.
+        state["allergy_note"] = ("⚠️ Just so you know, almond milk and hazelnut syrup contain nuts, so I'll leave "
+                                 "them out because of the nut allergy. Oat or soy milk are nut-free swaps.")
     if state.get("nut_allergy"):
         # "nut" in an allergy is not a wish for a nutty taste
         for found in (keywords, prefs):
@@ -520,22 +577,42 @@ def handle_turn(text: str, history: list[dict], state: dict, menu: dict, system_
     if tool == "none" and re.search(r"not (about )?(coffee|ordering|a drink|drinks)|off[- ]?topic|unrelated|"
                                     r"math|homework|essay|\bcode\b|\bjoke", thought):
         tool = "off_topic"  # the model's own thought says this isn't about ordering a drink
-    if tool == "none" and state.get("shown") and not state.get("chosen") and re.search(
+    if tool == "choose_drink":
+        # Only the customer picks the drink: they must name one, give a list number, or say yes to an offer.
+        low = text.lower()
+        named = _drinks_in_order(text, menu)
+        agrees = re.search(r"\b(yes|yeah|yep|sure|ok(ay)?|that one|this one|it|i'?ll (take|have|get)|sounds good|"
+                           r"let'?s (do|go)|go with|first|second|third|last|one|two|three|number|[1-9])\b", low)
+        if from_button or not (named or (agrees and (state.get("shown") or state.get("considering")))):
+            tool = "find_drinks"
+    if tool == "none" and state.get("shown") and re.search(
             r"\b(other|another|more|else|different)\b.*\b(choices?|options?|drinks?|ones?)\b|"
             r"\bsame (choices|ones|drinks|options|list)\b|\bany (others|more)\b", text.lower()):
         tool, decision["more_options"] = "find_drinks", True  # they want new options, not a repeat
+    # The AI keeps the taste profile and returns it whole each turn. Python takes what CHANGED.
+    # (A value the AI leaves out is not a change: Python never forgets an answer the AI dropped.)
+    old = state["profile"]
+    prefs = {k: v for k, v in prefs.items() if old.get(k) != v}
     asked_wishes = {}
     if _is_question(text):
-        # A question ("is there anything fruity?") asks about a taste; it doesn't answer one. Its taste
-        # words are used for this search only, not saved as the customer's answers.
-        asked_wishes = {**keywords, **prefs}
-        prefs = {}
-    elif from_button:
-        prefs = {**prefs, **keywords}  # a tapped answer is exact
-    else:
-        prefs = {**keywords, **prefs}  # keywords only fill gaps the model left; the model's reading wins
+        # A question ("is there anything fruity?") asks about a taste; it doesn't answer one. What the
+        # AI read into it is used for this search only, not saved as the customer's answers.
+        asked_wishes, prefs = prefs, {}
+    if from_button:
+        prefs = {**prefs, **keywords}  # a tapped answer button is exact: no AI reading needed
+    elif KEYWORD_BACKUP and not _is_question(text) and tool != "off_topic":
+        model_has = {k for k, v in (decision.get("preferences") or {}).items() if v not in (None, "unknown")}
+        prefs = {**{k: v for k, v in keywords.items() if k not in model_has and old.get(k) != v}, **prefs}
+    if tool == "off_topic":
+        prefs = {}  # an off-topic message tells us nothing about their taste
+    if state.get("allergy_note") and not {k for k in parse_message(text) if k != "flavour"}:
+        prefs = {}  # "I have a nut allergy" says nothing about taste: don't let the AI guess one
     if keywords.get("milk") == "plant":
-        prefs["milk"] = "plant"  # allergies and intolerances are always saved (a Python rule)
+        prefs["milk"] = "plant"  # safety: allergies and intolerances are always saved (a Python rule)
+    named_now = _drinks_in_order(text, menu)
+    if len(named_now) == 1 and not _is_question(text):
+        # They named the drink they want: that settles coffee or no coffee, whatever was said before.
+        prefs["coffee"] = "no" if _drink(menu, named_now[0])["category"] == NON_COFFEE else "yes"
     apply_answers(state["profile"], prefs, text)
     state["last_meaning"] = {"intent": tool, "slots": prefs or asked_wishes, "drink": decision.get("drink", "none"),
                              "thought": decision.get("thought", "")}
@@ -554,10 +631,30 @@ def handle_turn(text: str, history: list[dict], state: dict, menu: dict, system_
     recent = [m["content"] for m in history[:-1] if m["role"] == "assistant"][-2:]
     first_sentence = lambda s: re.split(r"(?<=[.!?])\s+", s.split("\n")[0])[0] if s else ""
 
+    focus = state.get("considering") or (state["shown"][0] if len(state.get("shown", [])) == 1 else None)
+    if tool == "find_drinks" and focus and _is_question(text) and re.search(r"\b(it|that|this)\b", text.lower()) \
+            and not re.search(r"\b(other|another|more|else|different)\b", text.lower()):
+        # "Is it very sweet?" right after one drink was offered is about THAT drink, not a new search.
+        tool, decision["drink"], decision["list_number"] = "drink_info", focus["name"], 0
+        state["last_meaning"]["intent"] = "drink_info (Python rule: 'it' = the drink just offered)"
+
+    still_to_ask = [] if (state.get("knows_order") or state.get("chosen")) else remaining_questions(profile)
+    wants_list = _is_question(text) or re.search(
+        r"suggest|recommend|options?|choices?|menu|popular|show me|\blist\b|ideas?|surprise|just pick|"
+        r"anything|whatever|what do you have|other|another|more|different|same", text.lower())
+    if tool == "find_drinks" and not wants_list and len(still_to_ask) > 1:
+        # Like the earlier version: keep asking (with answer buttons) until we know enough, unless the
+        # customer asks for suggestions. Listing drinks after one answer skipped most of the questions.
+        state["pending"] = still_to_ask[0]["key"]
+        ack = random.choice(["Got it!", "Okay!", "Thanks!", "Noted!", "Got it, thanks!"])
+        state["last_meaning"]["intent"] = "find_drinks → asking first (Python rule: still learning their taste)"
+        return f"{ack} {still_to_ask[0]['ask']}"
+
     if tool == "find_drinks":
         # The model wrote the intro; Python adds the real list (no second call needed).
         more = bool(decision.get("more_options")) or bool(
             re.search(r"\b(other|another|more|else|different|same)\b", text.lower()))
+        state["chosen"] = None  # they're looking at drinks again
         result, picks = tool_find_drinks(state, menu, asked_wishes, more)
         if not picks:
             # Nothing new fits: say so honestly and suggest changing something.
@@ -569,10 +666,20 @@ def handle_turn(text: str, history: list[dict], state: dict, menu: dict, system_
         intro = re.sub(r"[\s:]*\d+[.)]?\s*$", "", first_sentence(draft)).rstrip(" :")
         if intro and not intro.endswith((".", "!", ":")):
             intro += ":"
-        if not intro or _drinks_in_order(intro, menu) or "?" in intro:
+        if len(intro) < 15 or _drinks_in_order(intro, menu) or "?" in intro:
             intro = "Here's what I'd suggest:"
         notes = result.split("BE HONEST: ")[1] if "BE HONEST: " in result else ""
-        reply = intro + "\n\n" + (notes + "\n\n" if notes else "") + _render_list(picks, menu) + \
+        # A recap of their taste profile before the drinks (Python writes it from the saved answers, so
+        # it is always accurate). Shown again only if the profile changed, not on every "more options".
+        taste = describe(profile)
+        recap = ""
+        if len(profile) >= 2 and taste != state.get("recap_shown"):
+            recap = f"☕ **Your taste profile:** {taste}. (Tell me if I got anything wrong.)\n\n"
+            state["recap_shown"] = taste
+        listed = _render_list(picks, menu)
+        if state.get("nut_allergy"):
+            listed = _nut_safe_list(listed)
+        reply = recap + intro + "\n\n" + (notes + "\n\n" if notes else "") + listed + \
             "\n\nWhich one sounds good? Ask me about any of them, or say “the first one”."
         state["pending"] = None
         return _clean_reply(reply, state, menu)
@@ -585,6 +692,8 @@ def handle_turn(text: str, history: list[dict], state: dict, menu: dict, system_
             state["pending"] = None
             return _clean_reply(f"Sorry, I can't do that one: {reason}. Which other drink would you like?",
                                 state, menu)
+        if state.get("nut_allergy"):
+            chosen["nut_allergy"] = True  # so the order card shows it, even if only the AI caught the allergy
         state["chosen"], state["considering"], state["pending"] = chosen, None, None
         label = _drink_label(chosen)
         reply = draft if (chosen["name"].lower() in draft.lower()
@@ -621,6 +730,13 @@ def handle_turn(text: str, history: list[dict], state: dict, menu: dict, system_
             reply = "Sorry, I didn't quite catch that." + back_to_drink
     remaining = [] if (state.get("knows_order") or state.get("chosen")) else remaining_questions(profile)
     state["pending"] = _topic_asked(reply, remaining)
+    is_list = re.search(r"^\s*\d[.)]", reply, flags=re.MULTILINE)
+    if not state["pending"] and remaining and not is_list:
+        # Like the earlier version: always offer answer buttons for the next thing we don't know yet.
+        # If the reply didn't ask anything, it asks that question too, so the buttons make sense.
+        state["pending"] = remaining[0]["key"]
+        if "?" not in reply:
+            reply += f"\n\n**{remaining[0]['ask']}**"
     return _clean_reply(reply, state, menu)
 
 
@@ -673,7 +789,7 @@ def extract_order(history: list[dict], menu: dict, profile: dict | None = None,
     extras = last([("whipped cream", "Whipped cream"), ("cinnamon", "Cinnamon"), ("extra foam", "Extra foam")]) or "None"
     syrup = chosen.get("syrup") or "None"
     nut_note = None
-    if has_nut_allergy(history):  # a Python rule: no nut ingredients on the card, and a note for the barista
+    if chosen.get("nut_allergy") or has_nut_allergy(history):  # a Python rule: no nut ingredients on the card, and a note for the barista
         milk = "Oat" if milk == "Almond" else milk
         syrup = "None" if syrup == "Hazelnut" else syrup
         nut_note = "NUT ALLERGY: no almond milk or hazelnut syrup. Please use clean equipment."

@@ -72,7 +72,7 @@ ANSWER_RULES = {
         (r"\b(coffee|espresso|caffeine)\b", "yes"),
     ],
     "strength": [
-        (r"\b(not|no|less|isn'?t|don'?t like)\s+(too\s+|very\s+|so\s+|it\s+)?(strong|bitter|bold|intense)\b", "mild"),
+        (r"\b(not|no|less|isn'?t|don'?t like|don'?t want)\s+(too\s+|very\s+|so\s+|it\s+)?(strong|bitter|bold|intense)\b", "mild"),
         (r"\b(strong|stronger|strongest|bold|bolder|bitter|intense|kick|powerful|more coffee (taste|flavou?r)|"
          r"wake me up|extra shot|dark roast|energy|energi[sz]e|boost|"
          r"tired|sleepy|exhausted|shattered|knackered|drained|didn'?t sleep|no sleep|barely slept|long night|"
@@ -88,8 +88,9 @@ ANSWER_RULES = {
     ],
     "milk": [
         (r"\b(oat|soy|almond|dairy|lactose|vegan|plant)\b|can'?t (drink|have) (normal |cow'?s? )?milk", "plant"),
-        (r"\b(no milk|without milk|black|don'?t like milk|no cream)\b", "black"),
-        (r"\b(milk|milky|creamy|latte|with milk)\b", "milk"),
+        (r"\b(no|non|not|without|zero|skip( the)?|hold( the)?|don'?t (like|want)( any)?)[- ]?(milk|milky|creamy|cream)\b"
+         r"|\bblack\b|\bmilk[- ]?free\b", "black"),
+        (r"\b(milk|milky|creamy|latte|with milk|white coffee|white)\b", "milk"),  # "white coffee" = with milk
     ],
     "sweet": [
         (r"\b(not|no|un|zero|without)\s*-?\s*(sweet|sugar)|\bunsweetened\b|\bsugar[- ]?free\b|\bkosong\b"
@@ -130,6 +131,23 @@ def _clean(text: str) -> str:
     return " " + text.lower().replace("’", "'") + " "
 
 
+NEGATION = r"\b(no|not|non|never|without|avoid|cannot|can'?t|unable|allergic|allergy|intolerant|hate|dislike|" \
+           r"don'?t|doesn'?t|isn'?t|won'?t|nothing)\b"
+
+
+def _negated(lowered: str, match: re.Match) -> bool:
+    """True if a keyword is negated in its own part of the sentence ("i can't have any NUTS").
+
+    Rules that are themselves negative ("no milk", "not too sweet") contain the negation in the
+    match, so they still count. The look-back stops at a comma or "but/and/or/maybe", so in
+    "no sugar, but chocolate please" the word chocolate is not negated.
+    """
+    if re.search(NEGATION, match.group(0)):
+        return False
+    before = re.split(r"[,.;!?]|\b(?:but|and|or|maybe|though|also|so)\b", lowered[:match.start()])[-1]
+    return bool(re.search(NEGATION, " ".join(before.split()[-6:])))
+
+
 def parse_message(text: str, pending: str | None = None) -> dict:
     """Read every slot value a message contains (e.g. "iced and not too sweet" -> temp + sweet)."""
     found = {}
@@ -142,7 +160,8 @@ def parse_message(text: str, pending: str | None = None) -> dict:
     lowered = _clean(text)
     for key, rules in ANSWER_RULES.items():
         for pattern, value in rules:
-            if re.search(pattern, lowered):
+            # Use the first match that isn't negated: "no nuts" must not mean "likes nutty".
+            if any(not _negated(lowered, m) for m in re.finditer(pattern, lowered)):
                 found[key] = value
                 break
     # "fruity" answers the flavour question too, and "tea"/"no coffee" means caffeine-free.
