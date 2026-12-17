@@ -65,7 +65,9 @@ ANSWER_RULES = {
         (r"\b(hot|warm|warming)\b", "Hot"),
     ],
     "coffee": [
-        (r"\b(no|not|without|don'?t (want|like|drink))\s+(a\s+)?(coffee|caffeine)\b|\bnon-?coffee\b|\bno caffeine\b", "no"),
+        (r"\b(no|not|without|(don'?t|do not|not)\s+(really\s+|much\s+|actually\s+|even\s+)?(want|like|drink|into|a fan of))"
+         r"\s+(a\s+|any\s+|much\s+)?(coffee|caffeine)\b|\bnon-?coffee\b|\bno caffeine\b|\bnot a coffee (person|fan|drinker)\b",
+         "no"),
         (r"\b(tea|matcha|chai)\b", "no"),
         (r"\b(coffee|espresso|caffeine)\b", "yes"),
     ],
@@ -258,10 +260,10 @@ def profile_gaps(profile: dict, picks: list[dict], menu: dict) -> list[str]:
     return notes
 
 
-def profile_matches(profile: dict, menu: dict, limit: int = 5) -> list[dict]:
+def profile_matches(profile: dict, menu: dict, limit: int = 5, min_known: int = 2) -> list[dict]:
     """Score every menu drink against the taste profile and return the best few (empty if too little is known)."""
     taste_keys = ("coffee", "strength", "acidity", "milk", "sweet", "flavour")
-    if sum(1 for k in taste_keys if k in profile) < 2:
+    if sum(1 for k in taste_keys if k in profile) < min_known:
         return []  # not enough to go on yet: keep asking questions
 
     want, avoid = {}, set()

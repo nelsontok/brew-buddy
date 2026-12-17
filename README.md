@@ -12,26 +12,28 @@ Cafés that let you customise everything (roast, shots, milk, sweetness, syrups)
 - **AI:** [Ollama](https://ollama.com) running **locally** (REST API at `http://localhost:11434`) with the `qwen3:4b` model. No API key, no internet needed.
 - **Libraries:** `streamlit` (chat UI with answer buttons), `requests` (HTTP calls to Ollama), `python-dotenv` (settings)
 
-**How it works: one local AI call per message**
+**How it works: the AI decides, Python holds the rules**
 
 ```
 Customer types (or taps an answer button)
         │
         ▼
-Python builds a NOTE from taste_profile.py + menu.json:
-  KNOWN SO FAR · STILL TO ASK · BEST MATCHES on the menu · facts about what they just said
-  (e.g. which drinks really are bright/tangy, which always contain dairy) · drinks listed last
+1. DECIDE: the local model (qwen3:4b on Ollama) reads the recent conversation + a STATUS note
+   (what we know, what we don't, drinks listed, drink chosen) and returns JSON:
+     thought      "They don't like coffee and it's boiling outside, so something cold, no coffee."
+     preferences  coffee = no, temp = Iced          (values limited to the taste options)
+     tool         none / find_drinks / drink_info / choose_drink / new_order / off_topic
+     reply        what Brew Buddy says
         │
         ▼
-ONE call to the local model (qwen3:4b, SYSTEM_PROMPT + NOTE + the customer's message)
-returns JSON limited to menu values:
-  { learned: taste answers, action: ask / suggest / pick / off_topic / new_order,
-    suggested: drinks, picked: drink, reply: what Brew Buddy says }
+2. TOOLS (Python = the rulebook)
+     find_drinks   best real matches from menu.json + honest notes ("we don't have a spiced coffee")
+     drink_info    facts about one drink (taste, hot/iced, always contains dairy?)
+     choose_drink  checks the pick: real drink, real syrup, fits allergies / no-coffee; can REFUSE
+     + always: allergies are saved, nothing we don't sell is offered, dairy warnings
         │
         ▼
-Python keeps it honest: stores the answers (double-checked with keyword rules), checks every
-drink and syrup against menu.json, adds allergy warnings, tracks the numbered list
-("the second one") and the chosen drink, and adds the next question if the reply forgot it
+3. REPLY: the model's reply is used; for drink_info it writes a second reply from the facts
         │
         ▼
 "I'm ready to order" ──► Python builds the order card from the chosen drink + answers (instant)
@@ -40,15 +42,18 @@ drink and syrup against menu.json, adds allergy warnings, tracks the numbered li
 
 | File | Purpose |
 |---|---|
-| `app.py` | Streamlit chat screen with answer buttons, order card and "Order another drink" (phone or kiosk) |
-| `coffee_bot.py` | `SYSTEM_PROMPT`, `handle_turn` (one turn = one AI call), the NOTE for the model, honesty checks, order card, Ollama calls, error handling |
-| `taste_profile.py` | The taste topics and answer buttons (`QUESTIONS`), keyword rules that double-check the AI, and matching drinks to the taste profile |
+| `app.py` | Streamlit chat screen with answer buttons, order card, "Order another drink", and the AI's thought in the sidebar |
+| `coffee_bot.py` | `SYSTEM_PROMPT`, `handle_turn` (decide → tools → reply), the tools, honesty checks, order card, Ollama calls, error handling |
+| `coffee_bot_onecall_backup.py` | The previous version (one AI call that also had to fill a form). Rename it to `coffee_bot.py` to switch back |
+| `taste_profile.py` | The taste topics and answer buttons (`QUESTIONS`), drink matching, and keyword rules used only for tapped answers, allergies and filling gaps |
 | `menu.json` | Drinks with flavour tags (fruity, chocolatey, smooth…), syrups and options. Edit this to change the menu; everything else uses it automatically |
 | `research_notes.md` | Coffee research (taste profiles, popular drinks) behind the design |
 
-**Design decision: one AI call per message, grounded by Python.** Earlier versions let Python run a fixed question flow with the AI only filling in sentences; it felt like a form, looped on unexpected messages ("what drinks do you have?") and needed two AI calls per message. Now the local model holds the conversation itself (it answers questions, reacts, asks the next thing and suggests drinks) while Python gives it the facts each turn and checks its JSON answer against the menu. The sidebar shows **🧠 What the AI understood** for every message.
+**Design decision: the AI decides, Python holds the rules.** Earlier versions had Python run a script (a fixed list of questions, keyword rules that overwrote the AI). The AI actually understood "I don't really like coffee" as *no coffee*, but a keyword rule saw "coffee" and changed it to *yes*; the bot re-asked questions the customer had just answered and broke whenever the chat went off-script. Now the model reads the conversation (including its own replies, so it knows what it asked), writes a one-sentence **thought** about what the customer means, and chooses a tool. Python only enforces facts: the menu, allergies, real syrups and the order card. The sidebar shows **🧠 What the AI understood** (thought, tool, what it learned) for every message.
 
-**Design decision: the model never sees its own old replies.** The 4B model kept copying earlier replies word for word. It now gets the customer's recent messages plus Python's NOTE (what we know, what was listed), which stopped the repetition and made replies faster (about 4–5 s instead of 6–8 s).
+**Design decision: one model call for most messages.** Asking for a drink list, choosing a drink or answering a question takes one call (Python adds the real drink list or the confirmation itself); only "tell me about this drink" needs a second call. About 5 s per message on a laptop GPU.
+
+**Design decision: a question isn't an answer.** "Is it very sweet?" asks about a taste; it doesn't mean the customer wants it sweet. Taste words in a question are used for that search only and never saved.
 
 **Design decision: honesty comes from data, not the model.** Drink tastes, "nothing on our menu is truly sour", "the Spanish Latte and Affogato always contain dairy" and the final order card all come from `menu.json` and Python, so the small model can't invent them.
 
@@ -112,11 +117,11 @@ drink and syrup against menu.json, adds allergy warnings, tracks the numbered li
 
 ## Known Limitations
 
-- **A small local model is sometimes clumsy.** `qwen3:4b` occasionally describes a drink loosely (e.g. calling the Mocha "caramel") or skips a question. Python checks drinks, syrups, allergies and the order card against `menu.json`, and the customer can tap **Change something**, but the wording itself isn't checked.
-- **Speed depends on the laptop.** Each message takes about 4–5 s on a CPU-only laptop, and the first message after starting can take up to a minute while Ollama loads the model. Send one message before a demo to warm it up.
+- **A small local model is sometimes clumsy.** `qwen3:4b` occasionally words things loosely or picks a slightly odd next question. Python checks drinks, syrups, allergies and the order card against `menu.json`, and the customer can tap **Change something**, but the wording itself isn't checked.
+- **Speed depends on the laptop.** Each message takes about 5 s on a laptop GPU (RTX 4060), and the first message after starting can take up to a minute while Ollama loads the model. Send one message before a demo to warm it up.
 - One drink per order, English only, and no real payment or connection to a café's ordering system.
 
 ## Future Improvements
 
 - **Multiple drinks per order and a real "send"**: save confirmed orders to a file or database that a barista screen can display.
-- **A bigger local model on a GPU** (e.g. an 8B model) for smoother, more accurate conversation, plus voice input for the kiosk.
+- **One café server, many screens**: run Ollama on one machine with a GPU in the shop; kiosks and phones only open the web page. A bigger local model (e.g. 8B) would make the conversation smoother.

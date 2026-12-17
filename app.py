@@ -105,7 +105,9 @@ with st.sidebar:
     if meaning:
         with st.expander("🧠 What the AI understood", expanded=True):
             understood = {k: v for k, v in meaning["slots"].items() if v not in ("unknown", None)}
-            st.markdown(f"**Action:** {meaning['intent']}")
+            if meaning.get("thought"):
+                st.markdown(f"**Thought:** _{meaning['thought']}_")
+            st.markdown(f"**Tool:** {meaning['intent']}")
             if understood:
                 st.markdown("**Learned:** " + ", ".join(f"{k} = {v}" for k, v in understood.items()))
             if meaning.get("drink") not in (None, "none"):
