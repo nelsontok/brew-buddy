@@ -1,0 +1,10 @@
+.env
+.venv/
+venv/
+__pycache__/
+*.pyc
+.streamlit/secrets.toml
+
+# Local tool settings and course material (not part of the project)
+.claude/
+AI_Training_Capstone_Requirements_Dec_2026.pdf
